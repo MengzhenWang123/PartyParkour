@@ -1,0 +1,175 @@
+"""两个方向固定分区。顺序通过必须有踩顶、落地双脚接触和最后的稳定前进。"""
+import numpy as np
+import torch
+
+class LinkTask:
+    def __init__(self,env,cmd,folder):
+        self.env=env;self.cmd=cmd;device=cmd.device
+        self.half=round(env.num_envs*.075);self.n=n=2*self.half
+        self.lanes=torch.tensor(np.load(folder/'lanes.npy'),device=device)
+        self.lane=torch.zeros((n,14),device=device)
+        idx=torch.arange(n,device=device)
+        # 每个方向约 2/3 固定高速，避免短回合改变速度统计。
+        self.fast=(idx%self.half)%3!=0
+        self.group=(idx//self.half)*2+self.fast.long()
+        self.vref=torch.where(self.fast,2.,1.)
+        self.top=torch.zeros(n,2,dtype=torch.bool,device=device)
+        self.land=torch.zeros(n,2,2,dtype=torch.bool,device=device)
+        self.cleared=self.top.clone();self.hold=torch.zeros_like(idx)
+        self.wait=torch.zeros_like(idx);self.max_x=torch.zeros(n,device=device)
+        self.last_move=torch.zeros_like(idx);self.best_x=self.max_x.clone()
+        self.sums=torch.zeros(4,10,device=device,dtype=torch.float64)
+        self.feet=[env.robot_config.body_names.index(side+'_ankle_roll_link') for side in ('left','right')]
+        self.recovery_age=torch.zeros((n,2),dtype=torch.long,device=device)
+        self.recovered=torch.zeros_like(self.cleared)
+        self.streak=torch.zeros_like(self.recovery_age)
+        self.recovery_stats=torch.zeros(4,6,dtype=torch.float64,device=device)
+        self.fault=torch.zeros((),dtype=torch.bool,device=device)
+
+    def reset(self,ids):
+        ids=ids[ids<self.n];sim=self.env.simulator
+        lane=self.lanes[self.group[ids]*64+torch.randint(64,ids.shape,device=ids.device)]
+        self.lane[ids]=lane;self.top[ids]=False;self.land[ids]=False;self.cleared[ids]=False
+        self.recovery_age[ids]=0;self.recovered[ids]=False;self.streak[ids]=0
+        self.wait[ids]=torch.randint(12,51,ids.shape,device=ids.device)
+        self.max_x[ids]=lane[:,0];self.best_x[ids]=lane[:,0];self.last_move[ids]=0;self.hold[ids]=0
+        sim.robot_root_states[ids,:13]=0.;sim.robot_root_states[ids,:2]=lane[:,:2]
+        sim.robot_root_states[ids,2]=.78;sim.robot_root_states[ids,6]=1.
+        sim.dof_pos[ids]=self.env.default_dof_pos[ids];sim.dof_vel[ids]=0.
+        sim.dof_state[ids,:,0]=self.env.default_dof_pos[ids];sim.dof_state[ids,:,1]=0.
+
+    def code(self):
+        # 与部署的离散方向指令一致，不给 actor 输入关卡标签或绝对位置。
+        y=self.env.simulator.robot_root_states[:self.n,1]-self.lane[:,1]
+        turn=torch.where(y>.55,3,torch.where(y<-.55,1,0))+(y.abs()>1.25).long()
+        return torch.where(self.env.episode_length_buf[:self.n]<self.wait,0,1+5*self.fast.long()+turn)
+
+    def step(self):
+        env=self.env;sim=env.simulator;n=self.n;r=sim.robot_root_states[:n]
+        x,y,z=r[:,0],r[:,1]-self.lane[:,1],r[:,2]
+        up=1-2*(r[:,3].square()+r[:,4].square())
+        elapsed=env.episode_length_buf[:n];active=elapsed>self.wait
+        feet=sim._rigid_body_pos[:n,self.feet];fz=feet[:,:,2]-.035
+        loaded=sim.contact_forces[:n,self.feet,2]>5.
+        boxes=self.lane[:,2:].reshape(n,2,6)
+        cx,length,height,c,s,far=boxes.unbind(2)
+        dx=feet[:,None,:,0]-cx[:,:,None];dy=feet[:,None,:,1]-self.lane[:,None,1:2]
+        u=c[:,:,None]*dx+s[:,:,None]*dy;v=c[:,:,None]*dy-s[:,:,None]*dx
+        hit=((u.abs()<=length[:,:,None]/2+.05)&(v.abs()<=.80)&loaded[:,None,:]&
+             ((fz[:,None,:]-height[:,:,None]).abs()<=.06)).any(2)
+        hit[:,1]&=self.cleared[:,0]
+        first_hit=hit&~self.top;self.top|=hit
+        self.land|=self.top[:,:,None] & (feet[:,None,:,0]>=far[:,:,None]) & (dy.abs()<1.1) & loaded[:,None,:] & (fz[:,None,:].abs()<=.08)
+        passed=self.land.all(2)&(x[:,None]>far+.1)&(up[:,None]>.42)&(z[:,None]>.43)
+        new=passed&~self.cleared;self.cleared|=passed
+        stable=(z>.48)&(up>.70)&(y.abs()<1.25)
+        self.hold=torch.where(self.cleared[:,1]&(x>far[:,1]+1.5)&stable,self.hold+1,0)
+        success=self.hold>=25
+        moved=x>self.best_x+.15
+        self.last_move=torch.where(moved,elapsed,self.last_move);self.best_x=torch.where(moved,x,self.best_x)
+        bypass=(~self.top & (x[:,None]>far+.55)).any(1)
+        fall=(z<.28)|(up<-.15)|(y.abs()>1.8)|(x<self.lane[:,0]-.85)
+        expired=(elapsed>=1000)|((elapsed-self.last_move)>240)|(x>far[:,1]+4.)
+        fail=~success&(fall|bypass|expired)
+        # 增量只奖励新的前进距离。站住不走、绕行、反复踩顶均不能反复得分。
+        progress=(x-self.max_x).clamp(0,.08);self.max_x=torch.maximum(x,self.max_x)
+        speed=torch.exp(-.8*(r[:,7]-self.vref).square()-.5*r[:,8].square())
+        tracking=torch.exp(-1.8*y.square())*up.clamp(0,1)
+        standing=.02*(1.5*tracking-.2*r[:,7:9].square().sum(1))
+        reward=torch.where(active,progress/self.vref*(1.7+1.1*speed+1.6*tracking)-.012*y.square(),standing)
+        reward+=.65*first_hit.sum(1)+new[:,0].float()+1.4*new[:,1].float()+2.*success.float()-1.3*fail.float()
+        # Footfall may be staggered. Start one 25-frame window per obstacle only
+        # after both feet have touched down and the root has passed its far edge.
+        # End the first window early if the next obstacle is already mounted.
+        self.recovery_age.add_(self.cleared.long()).clamp_(max=26)
+        window=(self.recovery_age>0)&(self.recovery_age<=25)
+        window[:,0]&=~self.top[:,1]
+        bonus,spin,drift,earned=self.recovery_terms(r,y,up,window,fail)
+        self.reward=reward+bonus-spin-drift
+        metrics=torch.stack((new.sum(1),window.any(1),earned,bonus,spin,drift),1)
+        self.recovery_stats.index_add_(0,self.group,metrics.double())
+        env.reset_buf[:n]=(success|fail).to(env.reset_buf.dtype);env.time_out_buf[:n]=False
+        row=torch.stack((success|fail,first_hit[:,0],new[:,0],first_hit[:,1],new[:,1],success,fall,bypass,expired,active),1)
+        self.sums.index_add_(0,self.group,row.double())
+        self.fault.logical_or_(~torch.isfinite(self.reward).all()|self.cmd.motion_end_reset[:n].any())
+
+    def recovery_terms(self,r,y,up,window,fail):
+        # World root velocities. Yaw is free. No charge for moving back toward
+        # the centerline. Cap both terms so an awkward landing still pays off.
+        active=window.any(1)
+        roll_pitch=r[:,10:12].norm(dim=1)
+        outward=(r[:,8]*y.sign()).clamp_min(0.)
+        spin=.004*(roll_pitch-1.5).clamp(0,1.5).square()*active
+        drift=.012*(outward-.15).clamp(0,.8).square()*active*(y.abs()>.05)
+        ready=(up>.85)&(r[:,2]>.53)&(roll_pitch<1.5)&(y.abs()<.55)
+        ready&=(r[:,8].abs()<.45)&(r[:,7]>.45*self.vref)&(r[:,7]<1.6*self.vref)&~fail
+        self.streak=torch.where(window&ready[:,None],self.streak+1,0)
+        hit=(self.streak>=5)&~self.recovered
+        self.recovered|=hit
+        earned=hit.any(1)
+        return .20*earned.float(),spin,drift,earned
+
+    def install(self,probs):
+        env=self.env;cmd=self.cmd;n=self.n
+        assert not env._update_tasks_before_termination and cmd.motion_cfg.resample_on_motion_end
+        assert not cmd.motion.motion_ends[1].item() and abs(env.dt-.02)<1e-6
+        edges=torch.tensor(probs[:-1],device=cmd.device).cumsum(0)
+        def sample(ids,count):
+            k=torch.searchsorted(edges,torch.rand(count,device=cmd.device),right=True)
+            pos=(torch.rand(count,device=cmd.device)*cmd._expert_pool_lengths[k]).long()
+            ts=torch.empty_like(k)
+            for i,pool in enumerate(cmd._expert_frame_pools):
+                mask=k==i;ts[mask]=pool[pos[mask]]
+            cmd.motion_ids[ids]=k;cmd.time_steps[ids]=ts
+            return torch.zeros_like(ts),torch.full_like(ts,cmd.motion.time_step_total)
+        cmd._sample_expert_balanced=sample
+        reset0=env.reset_envs_idx
+        def reset(env_ids,*args,**kw):
+            reset0(env_ids,*args,**kw)
+            if env_ids.numel():self.reset(env_ids)
+        env.reset_envs_idx=reset
+        # Keep the merged NPZ cursor away from clip boundaries on free-running rows only.
+        step0=cmd.step
+        def advance():
+            cmd.time_steps[:n]=0
+            step0()
+        cmd.step=advance
+        obs0=env.observation_manager._compute_term
+        def observations(group_name,term_name,term_cfg,**kw):
+            val=obs0(group_name,term_name,term_cfg,**kw)
+            if group_name=='actor_obs' and term_name=='velocity_command':
+                val[:n].zero_().scatter_(1,self.code()[:,None],1.)
+            elif group_name=='teacher_obs' and term_name=='which_motion':val[:n]=-1
+            elif group_name=='critic_obs' and term_name.startswith('motion_'):
+                val[:n]=0.
+                if term_name=='motion_command':
+                    # Critic-only geometry and phase replace the absent reference at fixed input width.
+                    r=env.simulator.robot_root_states[:n];g=self.lane[:,2:].reshape(n,2,6).clone()
+                    g[:,:,0]-=r[:,0,None];g[:,:,5]-=r[:,0,None]
+                    val[:n,:12]=g.flatten(1).clamp(-6,6)/3
+                    val[:n,12]=r[:,1]-self.lane[:,1];val[:n,13]=self.vref/2
+                    val[:n,14:16]=self.top;val[:n,16:18]=self.cleared
+                    val[:n,18]=env.episode_length_buf[:n]<self.wait
+                    val[:n,19:23]=r[:,3:7];val[:n,23]=r[:,2]
+                    val[:n,24:28]=self.land.flatten(1);val[:n,28]=self.hold/25.
+            return val
+        env.observation_manager._compute_term=observations
+        terminate0=env._check_termination
+        def check():
+            terminate0();self.step()
+        env._check_termination=check
+        # Leave contact, action-rate and joint-limit costs intact. Drop all six reference terms.
+        rm=env.reward_manager
+        names=[k for k in rm._term_names if k.startswith('motion_')]
+        assert len(names)==6 and set(rm._term_names)-set(names)=={'action_rate_l2','limits_dof_pos','undesired_contacts'}
+        def masked(fn):
+            def call(*args,**kw):
+                value=fn(*args,**kw).clone();value[:n]=0.;return value
+            return call
+        for name in names:
+            table=rm._term_instances if name in rm._term_instances else rm._term_funcs
+            table[name]=masked(table[name])
+        original=env._compute_reward
+        def reward():
+            original();env.rew_buf[:n]+=self.reward
+        env._compute_reward=reward
