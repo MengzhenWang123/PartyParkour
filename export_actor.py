@@ -13,6 +13,8 @@ def main():
     source, target = map(Path, sys.argv[1:])
     checkpoint = torch.load(source, map_location="cpu", weights_only=True)
     args, state = checkpoint["args"], checkpoint["pi"]
+    if args.get("php_teacher_schema")!="php-torso-native-v2":
+        raise ValueError("Checkpoint has a different teacher interface")
     assert args["interface"] == "joint" and args["obs_err"] == "none"
     assert args["ref_enc"] == "mlp" and not args["grip"]
     assert args["hist"] == args["goal_frames"] == 10
@@ -50,7 +52,7 @@ def main():
     torch.testing.assert_close(action, actor(x, g))
     torch.jit.save(traced, str(target), _extra_files={
         "teacher.json": json.dumps({"iteration": checkpoint["iteration"], "dof_names": names,
-                                    "obs_dim": obs_dim, "scan": "pelvis_z_minus_top_minus_0.5","schema":"php-pelvis-v1","fields":OBS_FIELDS}),
+                                    "obs_dim": obs_dim, "scan": "pelvis_z_minus_top_minus_0.5","schema":"php-torso-native-v2","fields":OBS_FIELDS}),
     })
     if "wm" in checkpoint:
         from paper_model import ContactTermination

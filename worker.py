@@ -46,7 +46,11 @@ def run(pipe):
             picks=[next(r["slot"] for r in train if manifest["clips"][r["clip"]]["group"]==manifest["groups"][k]) for k in range(len(manifest["groups"]))]
             slots=torch.tensor([picks[i%len(picks)] for i in range(count)],device=device)
         else:
-            slots=torch.randint(len(train),(count,),device=device)
+            from focus_sampler import SkillSampler
+            focus = SkillSampler(cmd,manifest,train)
+            slots = focus.initial_slots(count)
+            cmd.adaptive_timesteps_sampler.sample_global_time_steps = focus.sample
+            print("FOCUS_RESET_WEIGHTS", focus.weights, flush=True)
         initial_observation(env,cmd,slots)
         env.is_evaluating=False
 
@@ -57,6 +61,8 @@ def run(pipe):
         def snapshot():
             ids=cmd.motion_ids.long()
             assert bool(((ids>=0)&(ids<len(train))).all())
+            if os.environ.get("PM_ISAAC_CHECK")!="1" and not bool(focus.allowed[ids].all()):
+                raise RuntimeError("A skill outside the five selected groups entered training")
             phase=cmd.time_steps-starts[ids]
             assert bool(((phase>=0)&(cmd.time_steps<ends[ids])).all())
             raw=sim.robot_root_states
@@ -94,6 +100,16 @@ def run(pipe):
                 request=pipe.recv()
                 if request is None: break
                 cmd_name,values=request
+                if cmd_name=="native_fields":
+                    from holosoma.managers.observation.terms import wbt
+                    native_cmd=wbt.motion_command(env)
+                    fields=(native_cmd[:,:29][:,to_party],native_cmd[:,29:][:,to_party],
+                            wbt.motion_ref_pos_b(env),wbt.motion_ref_ori_b(env),
+                            wbt.base_lin_vel(env),wbt.base_ang_vel(env),
+                            wbt.dof_pos(env)[:,to_party],wbt.dof_vel(env)[:,to_party],
+                            wbt.actions(env)[:,to_party],physical_scan(env))
+                    pipe.send(("native_fields",torch.cat(fields,-1).cpu().numpy()))
+                    continue
                 if cmd_name in ("sampler_state","restore_sampler"):
                     sampler=getattr(cmd,"adaptive_timesteps_sampler",None)
                     fields=("current_bin_failed_count","bin_failed_count") if sampler is not None else ()

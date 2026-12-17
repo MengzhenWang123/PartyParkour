@@ -12,9 +12,14 @@ from observation import policy_input,OBS_FIELDS,TERRAIN_SAMPLES
 
 def configure_terrain():
     # WorldModel.inputs and Critic use the same physical height signal as the policy.
-    terrain.SCAN_X=terrain.SCAN_Y=(-.35,.35,17)
+    terrain.SCAN_X=terrain.SCAN_Y=(-.8,.8,17)
+    terrain.scan_points=native_scan_points
     terrain.SCAN_DIM=TERRAIN_SAMPLES
     terrain.scan=paper_scan
+
+def native_scan_points(device):
+    line=torch.arange(-.8,.8+1e-9,.1,device=device)
+    return torch.stack(torch.meshgrid(line,line,indexing="xy"),dim=-1).reshape(-1,2)
 
 def paper_scan(S,boxes):
     from physical_height import world_height
@@ -31,8 +36,11 @@ class PaperMDP(MDP):
         return self.obs_from_height(S,a_prev,xi,f,paper_scan(S,xi[...,-terrain.XI_DIM:]))
 
     def obs_from_height(self,S,a_prev,xi,f,height):
-        return policy_input(*S,a_prev,self.default_q+xi[...,1:30],self.motion.root_p[f],self.motion.root_R[f],
-                            self.motion.q[f],self.motion.qd[f],height)
+        p,R,v,w,q,qd=S
+        off,axes=self.kin.pose(R,q,[self.php_torso])
+        return policy_input(p+off[...,0,:],axes[...,0,:,:],R,v,w,q,qd,a_prev,
+                            self.default_q+xi[...,1:30],self.motion.body_p[f,self.php_torso],
+                            self.motion.body_R[f,self.php_torso],self.motion.q[f],self.motion.qd[f],height)
 
 class ContactTermination(nn.Module):
     def __init__(self, n_bodies):

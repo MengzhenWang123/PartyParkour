@@ -1,4 +1,4 @@
-"""PHP distillation adapter for the exported pelvis-anchored teacher."""
+"""PHP distillation adapter for the exported torso-anchored teacher."""
 from dataclasses import replace
 import torch
 from wbt_training.utils.student_teacher import PhpDistillationPPO

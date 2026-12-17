@@ -24,6 +24,8 @@ parser.add_argument("--php-push", action="store_true", help="apply small world-f
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None, help="last.pt of a run to continue")
+parser.add_argument("--focus-init", help="45k evaluated policy and world-model weights for climb training")
+parser.add_argument("--focus-policy", help="Recover the policy-only 2000 checkpoint from the same focus run")
 parser.add_argument("--init", type=str, default=None,
                     help="last.pt whose world model, policy and critic start this run (fine-tuning, e.g. on a few clips); "
                          "optimizers, learning-rate control and reset statistics start fresh")
@@ -232,12 +234,15 @@ parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
                          "(grip.GripCfg)")
 parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 args = parser.parse_args()
+args.php_teacher_schema = "php-torso-native-v2"
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
+if args.focus_policy and (not args.focus_init or args.resume or args.init):
+    parser.error("--focus-policy requires --focus-init only")
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
 
 import torch
@@ -432,6 +437,7 @@ KP_DIAG = torch.zeros(1, device=ldev)  # --kp_aux: RMS error (rad) of the latent
 # long-training guards (inside the graphs): running means of the world-model / critic losses (--wm_guard / --v_guard),
 # skipped steps since the last log line, and the share of the critic's unclipped outputs beyond --v_clip (EMA)
 WM_EMA, WM_SKIP = torch.zeros((), device=dev), torch.zeros((), device=dev)
+WM_CALIBRATION = torch.zeros((), device=dev, dtype=torch.int64)
 V_EMA, V_SKIP = torch.zeros((), device=ldev), torch.zeros((), device=ldev)
 V_SAT = torch.zeros((), device=ldev)
 ALPHA = torch.tensor(robot.action_scale_list(), device=ldev)  # action units -> joint-setpoint radians
@@ -544,6 +550,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    if ck.get("args", {}).get("php_teacher_schema") != args.php_teacher_schema:
+        raise ValueError("Incompatible teacher checkpoint")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -563,9 +571,36 @@ if args.resume:
         print(f"--resume: no control state in {args.resume}; LR trigger and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
     del ck
+elif args.focus_init:
+    assert not args.init and not args.resume
+    ck = torch.load(args.focus_init, map_location=dev, weights_only=False)
+    assert ck["iteration"] == 45000 and ck["args"]["php_teacher_schema"] == args.php_teacher_schema
+    check_pruned(ck["args"], what=args.focus_init)
+    wm.load_state_dict(ck["wm"], strict=True)
+    if args.focus_policy:
+        partial = torch.load(args.focus_policy, map_location=dev, weights_only=True)
+        prior = partial["args"]
+        if partial["iteration"] != 2000 or any(prior.get(k) != vars(args)[k] for k in (
+                "focus_init", "php_teacher_schema", "robot", "motion_dir", "num_envs", "actor_scan", "hist", "seed")):
+            raise ValueError("Unexpected focus checkpoint or different parent, robot or task")
+        check_pruned(prior, what=args.focus_policy)
+        ck["pi"] = partial["pi"]
+        start_it, wall_offset, sim_steps = partial["iteration"], partial["wall_time"], partial["sim_steps"]
+        print("FOCUS_POLICY", args.focus_policy, "policy iteration=", start_it, "world model=", args.focus_init, flush=True)
+        del partial
+    pi.load_state_dict(ck["pi"], strict=True)
+    pi_l.load_state_dict(ck["pi"], strict=True)
+    if pi_avg is not None:
+        pi_avg.module.load_state_dict(ck["pi"], strict=True)
+        pi_avg.n_averaged.fill_(1)
+    print("FOCUS_INIT source=", args.focus_init, "iteration=", ck["iteration"],
+          "policy=", args.focus_policy or args.focus_init, "fresh=critic,optimizers", flush=True)
+    del ck
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
+    if ck.get("args", {}).get("php_teacher_schema") != args.php_teacher_schema:
+        raise ValueError("Incompatible teacher checkpoint")
     check_pruned(ck.get("args", {}), what=args.init)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
@@ -786,7 +821,13 @@ def wm_update():
     gn = nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
     if args.wm_guard > 0:  # skip an update whose loss is far above its running mean (or not finite)
         l = loss.detach()
-        ok = torch.isfinite(l) & torch.isfinite(gn) & ((WM_EMA <= 0) | (l < args.wm_guard * WM_EMA))
+        finite = torch.isfinite(l) & torch.isfinite(gn)
+        within_guard = (WM_EMA <= 0) | (l < args.wm_guard * WM_EMA)
+        if args.focus_init:
+            # Estimate the loss scale on live climb data after trace/capture.
+            within_guard = within_guard | (WM_CALIBRATION < 200)
+            WM_CALIBRATION.add_(finite.long())
+        ok = finite & within_guard
         WM_SKIP.add_((~ok).float())
         WM_EMA.copy_(torch.where(ok, torch.where(WM_EMA > 0, 0.99 * WM_EMA + 0.01 * l, l), WM_EMA))
         for p in wm.parameters():
@@ -1140,6 +1181,8 @@ from backend import IsaacRollouts, verify
 env = IsaacRollouts(args.num_envs,robot,motion,mdp,layout,dev)
 if args.resume:
     env.restore_training_state(RESUME_CTRL or {},sim_steps,args.resume)
+elif args.focus_policy:
+    env.restore_training_state({},sim_steps,args.focus_policy)
 CHECK_ONLY = os.environ.get("PM_ISAAC_CHECK","1")=="1"
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -1489,7 +1532,7 @@ if args.pipeline:
         del check_grad, check_next, check_v, check_r, check_d, check_action, check_obs, check_batch, check_hist
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
@@ -1499,8 +1542,7 @@ LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy
 LOG_SKIP = "wm_skip" in open(log_path).readline()
 LOG_VSAT = "v_sat" in open(log_path).readline()
 LOG_ALLOC = "al_ent" in open(log_path).readline()
-# periodic checkpoints hold only the deployed policy (what the evaluators read) and are written by one background writer
-# (a failed write is re-raised in the training loop or at the end, at most 2 queued); last.pt is written at the end
+# Only extra --ckpt_at snapshots are policy-only; regular checkpoints include training state.
 CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
 
 
@@ -1527,6 +1569,10 @@ if RESUME_CTRL is not None:
     print(f"--resume: LR trigger at {DECAY_AT[0]}", flush=True)
 
 
+if args.focus_init:
+    WM_EMA.zero_()
+    WM_SKIP.zero_()
+    WM_CALIBRATION.zero_()
 for it in range(start_it, args.iterations):
     if it == args.gc_den_ref_it:
         GC_REF_ON.zero_()
@@ -1640,7 +1686,7 @@ for it in range(start_it, args.iterations):
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time
-    if not final_ck and not timed and ((it + 1) % args.ckpt_every == 0 or it + 1 in CKPT_AT):
+    if not final_ck and not timed and (it + 1) % args.ckpt_every != 0 and it + 1 in CKPT_AT:
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1663,6 +1709,9 @@ for it in range(start_it, args.iterations):
         last = os.path.join(args.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)
+        archived = os.path.join(args.log_dir, f"resume_{it + 1:06d}.pt")
+        if not os.path.exists(archived):
+            os.link(last, archived)
         small = {k: ck[k] for k in ("pi", "pi_live", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")

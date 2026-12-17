@@ -39,11 +39,11 @@ class IsaacRollouts:
         manifest=json.loads((Path(os.environ["PHP_LAYOUT_DIR"])/"manifest.json").read_text())
         assert manifest["sha256"]==digest
         self.mesh_digest=digest
-        assert set(info["anchor"])=={"pelvis"}
+        assert info["anchor"]==["torso_link"]
         self.slot_clip=torch.tensor([r["clip"] for r in manifest["layouts"] if r["split"]=="train"],device=device)
         self.counts=torch.zeros(len(self.slot_clip),device=device,dtype=torch.long)
         self.default_q=mdp.default_q
-        mdp.php_torso=list(robot.tracked_bodies).index("pelvis")
+        mdp.php_torso=list(robot.tracked_bodies).index(info["anchor"][0])
         mdp.php_dt=float(info["dt"])
         mdp.php_body_ids=[list(robot.tracked_bodies).index(n) for n in info["tracked"]]
         mdp.php_limb_ids=[list(robot.tracked_bodies).index(n) for n in info["limbs"]]
@@ -57,6 +57,27 @@ class IsaacRollouts:
         mdp.php_contact_weight=info["contact"]
         self.reward_info=info
         self.unpack(snapshot)
+        if os.getenv("PHP_VERIFY_NATIVE"):
+            self.compare_native()
+    def compare_native(self):
+        from observation import OBS_FIELDS
+        from paper_model import paper_scan
+        from partymimic import terrain
+        self.pipe.send(("native_fields",None))
+        _,data=self.receive("native_fields")
+        native=torch.as_tensor(data,device=self.device)
+        S=unflatten_state(self.s)
+        actual=self.mdp.obs_from_height(S,native[:,131:160],self.xi,self.f,self.scan)
+        predicted_scan=paper_scan(S,self.xi[...,-terrain.XI_DIM:])
+        fields=[(name,width) for name,width,_ in OBS_FIELDS]+[("scan",289)]
+        errors=(actual-native).abs().amax(0)
+        report={name:float(chunk.max()) for (name,_),chunk in zip(fields,errors.split([n for _,n in fields]))}
+        report["modeled_vs_native_scan_max_m"]=float((predicted_scan-self.scan).abs().max())
+        report["modeled_vs_native_scan_over_1cm"]=int(((predicted_scan-self.scan).abs()>.01).sum())
+        report["environments"]=self.N
+        Path(os.environ["PHP_VERIFY_NATIVE"]).write_text(json.dumps(report,indent=2))
+        if max(report[name] for name,_ in fields)>.006 or report["modeled_vs_native_scan_over_1cm"]:
+            raise ValueError(f"Native teacher field comparison: {report}")
     def training_state(self):
         self.pipe.send(("sampler_state",None))
         _,buffers=self.receive("sampler_state")

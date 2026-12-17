@@ -9,6 +9,8 @@ class Teacher:
     def __init__(self,env,model,names,noise):
         self.env,self.actor,self.noise=env,model,noise
         self.cmd=env.command_manager.get_state("motion_command")
+        if list(self.cmd.motion_cfg.body_name_ref)!=["torso_link"]:
+            raise ValueError("Expected the torso-anchored PHP motion command")
         php=list(env.robot_config.dof_names)
         if len(names)!=29 or len(set(names))!=29 or set(names)!=set(php): raise ValueError("Joint name mismatch")
         self.to_party=[php.index(n) for n in names]
@@ -32,8 +34,8 @@ class Teacher:
         prev=prev*env.action_scales[order]
         prev=torch.where(reset[:,None],0.,prev)
         ref_R=quat_to_mat(cmd.root_quat_w[:,[3,0,1,2]])
-        o=policy_input(root[:,:3],R,root[:,7:10],root[:,10:13],env.simulator.dof_pos[:,order],
-                       env.simulator.dof_vel[:,order],prev,default,cmd.root_pos_w,ref_R,
+        o=policy_input(cmd.robot_ref_pos_w,quat_to_mat(cmd.robot_ref_quat_w[:,[3,0,1,2]]),R,root[:,7:10],root[:,10:13],env.simulator.dof_pos[:,order],
+                       env.simulator.dof_vel[:,order],prev,default,cmd.ref_pos_w,quat_to_mat(cmd.ref_quat_w[:,[3,0,1,2]]),
                        cmd.joint_pos[:,order],cmd.joint_vel[:,order],physical_scan(env))
         if self.noise:
             o=o+(torch.rand_like(o)*2-1)*self.noise_scale
@@ -57,7 +59,7 @@ def load_bridge(env,path,noise=False):
     meta={"teacher.json":""}
     actor=torch.jit.load(str(path),map_location=env.device,_extra_files=meta).eval()
     info=json.loads(meta["teacher.json"])
-    if info.get("schema")!="php-pelvis-v1" or info["obs_dim"]!=449:
+    if info.get("schema")!="php-torso-native-v2" or info["obs_dim"]!=449:
         raise ValueError("Incompatible teacher observation contract")
     return Teacher(env,actor,info["dof_names"],noise)
 

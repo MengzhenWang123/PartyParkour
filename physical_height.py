@@ -67,7 +67,7 @@ def world_height(S,box):
     heading=torch.atan2(R[...,1,0],R[...,0,0]).unsqueeze(-1)
     cs,sn=heading.cos(),heading.sin()
     points=terrain.scan_points(p.device)
-    x=pos[...,0:1]+cs*points[:,0]-sn*points[:,1]
-    y=pos[...,1:2]+sn*points[:,0]+cs*points[:,1]
+    x=(cs*points[:,0]-sn*points[:,1])+pos[...,0:1]
+    y=(sn*points[:,0]+cs*points[:,1])+pos[...,1:2]
     return p[...,2:3]-sample(x,y)[0]-.5
 
