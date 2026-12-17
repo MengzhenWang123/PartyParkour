@@ -133,6 +133,10 @@ def score(data, k, sha, duration, dt, names, root, ref, ankles, wrist, quat, for
             h = anchors[i]
             delta = (r[h:min(h + 61, stop), :3] - r[h, :3]) * 100
             case['advance20'] = int(np.minimum(delta[:, 2], delta[:, :2] @ axis).max(initial=0.) >= 20)
+    return summarize(cases, k, sha), cases
+
+
+def summarize(cases, k, sha):
     by_variant = successes_by_variant(cases)
     successes = [sum(counts) for counts in by_variant]
     low_cases = [c for c in cases if c['group'] == SKILLS[3]]
@@ -143,14 +147,14 @@ def score(data, k, sha, duration, dt, names, root, ref, ankles, wrist, quat, for
     return dict(iteration=k, sha=sha, successes=successes, score=value, low=low,
                 successes_by_variant=by_variant,
                 teacher=TEACHER, weights=WEIGHTS, skills=SKILLS, totals=TOTALS, mesh=MESH,
-                seed=2026121202, yaw_limit_deg=45, autonomous=True, split='validation'), cases
+                seed=2026121202, yaw_limit_deg=45, autonomous=True, split='validation')
 
 
 def publish(path, obj):
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.part')
     try:
         tmp.write_text(json.dumps(obj, allow_nan=False) + '\n', encoding='utf8')
-        tmp.replace(path)
+        os.link(tmp, path)  # Atomic publication that cannot replace an existing report.
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -207,11 +211,45 @@ def evaluate(k):
     ev.close_simulation_app(app)
 
 
+def run_validation(k):
+    """Serialize the original queue and any supplemental replays before loading Isaac."""
+    import fcntl
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / 'evaluation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        out = ROOT / 'eval' / str(k)
+        result, details = out / 'result.json', out / 'cases.json'
+        if not result.exists() and not details.exists():
+            return evaluate(k)
+        if not result.is_file() or not details.is_file():
+            raise ValueError(f'Incomplete validation at {out}, refusing to overwrite it')
+
+        checkpoint = ROOT / 'train' / f'model_{k:05d}.pt'
+        sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+        report = json.loads(result.read_text(encoding='utf8'))
+        cases = json.loads(details.read_text(encoding='utf8'))
+        for i, case in enumerate(cases):
+            if case['slot'] != i or (case['group'] != SKILLS[0] and
+                                     case['passed'] != (case['status'] == 'passed')):
+                raise ValueError(f'Inconsistent validation case {i} at {out}')
+            if case['group'] == SKILLS[3] and any(
+                    case[key] not in (0, 1) for key in WEIGHTS
+                    if key != 'advance20' or case[key] is not None):
+                raise ValueError(f'Invalid low-climb metrics at slot {i}')
+        expected = summarize(cases, k, sha)
+        # Compare serialized JSON to distinguish booleans from integers and normalize tuples.
+        if json.dumps(report, sort_keys=True, allow_nan=False) != json.dumps(
+                expected, sort_keys=True, allow_nan=False):
+            raise ValueError(f'Validation does not match checkpoint or cases at {out}')
+        print('ADAPTIVE_VALIDATION_REUSED', json.dumps(report), flush=True)
+
+
 if __name__ == '__main__':
     try:
         checkpoint, = sys.argv[1:]
         sys.argv = sys.argv[:1]
-        evaluate(int(checkpoint))
+        run_validation(int(checkpoint))
     except BaseException:
         traceback.print_exc()
         sys.stderr.flush()
