@@ -1,0 +1,8 @@
+method,stage,gpu_count,total_parallel_envs,updates,training_seconds,gpu_hours,sim_control_steps
+PPO,walk_8_first,1,512,5000,10651.98,2.958883,61440000
+PPO,walk_8_resume,1,512,15000,28791.35,7.997597,184320000
+PPO,walk_64_saved,1,512,734,1290.6,0.358500,9019392
+PPO,walk_64_resume,1,512,15000,25167.93,6.991092,184320000
+PPO,low_step_64,1,1024,20000,37934.55,10.537375,491520000
+PartyMimic,ten_groups,2,4096,45000,49689.72,27.605400,463159296
+PartyMimic,five_skills,2,4096,19000,23095.98,12.831100,194822144
