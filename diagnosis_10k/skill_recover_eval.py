@@ -5,8 +5,9 @@ import traceback
 from unittest.mock import patch
 
 import skill_dynamic_eval as original
+from skill_recover_paths import RUN
 
-OUT = original.paired.BASE / 'skill_recover_11500'
+OUT = original.paired.BASE / RUN
 
 
 if __name__ == '__main__':

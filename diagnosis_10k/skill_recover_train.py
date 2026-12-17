@@ -7,8 +7,10 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+from skill_recover_paths import RUN, SAVE_EVERY
+
 HERE = Path(__file__).resolve().parent
-OUT = HERE / 'vision45/skill_recover_11500'
+OUT = HERE / 'vision45' / RUN
 
 
 def worker(probe):
@@ -34,8 +36,8 @@ def worker(probe):
     require(SAVE == OUT / 'train' and OUT.resolve() == OUT and not list(SAVE.glob('model_*.pt')),
             'Unexpected branch path or previous run')
     cfg = configuration(argparse.Namespace(manifest=manifest, root=OUT, iterations=LAST+1,
-        save_interval=250, num_mini_batches=96, seed=SEED, num_envs=8192,
-        label='skill_recover_11500', teacher=TEACHER))
+        save_interval=SAVE_EVERY, num_mini_batches=96, seed=SEED, num_envs=8192,
+        label=RUN, teacher=TEACHER))
     cfg = replace(cfg, algo=replace(cfg.algo, _target_='skill_recover_student.RecoverStudent'))
     opt = cfg.algo.config
     assert (opt.num_steps_per_env, opt.num_learning_epochs, opt.dagger_loss_coef,

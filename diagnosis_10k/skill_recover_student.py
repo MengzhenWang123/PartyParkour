@@ -4,6 +4,9 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
+
+from skill_recover_paths import RUN, SAVE_EVERY
 
 import torch
 import torch.distributed as dist
@@ -18,7 +21,7 @@ import skill_dynamic as skills
 from skill_dynamic_student import next_decision, share_decision, unpack
 
 CONTROL = BASE / 'skill_dynamic_dual'
-OUT = BASE / 'skill_recover_11500'
+OUT = BASE / RUN
 SAVE = OUT / 'train'
 FIRST, LAST = 11501, 12000
 SOURCE = CONTROL / 'train/model_11500.pt'
@@ -152,7 +155,7 @@ class RecoverStudent(AdaptiveStudent):
     def _checkpoint_metadata(self, iteration=None):
         metadata = super()._checkpoint_metadata(iteration=iteration)
         metadata['adaptive_dual'].update(parent_sha=SOURCE_SHA, skill_probs=self.skill_state['probs'],
-                                         source_iteration=FIRST-1, branch='skill_recover_11500')
+                                         source_iteration=FIRST-1, branch=RUN)
         metadata['skill_sampling'] = self.skill_state
         return metadata
 
@@ -162,7 +165,7 @@ class RecoverStudent(AdaptiveStudent):
             return
         dest = SAVE / f'model_{i:05d}.pt'
         tmp = Path(self.log_dir) / f'model_{i:05d}.partial'
-        require(FIRST <= i <= LAST and i % 250 == 0 and not dest.exists() and not tmp.exists(), 'Unexpected save')
+        require(FIRST <= i <= LAST and i % SAVE_EVERY == 0 and not dest.exists() and not tmp.exists(), 'Unexpected save')
         VisionStudent.save(self, path=str(tmp))
         os.link(tmp, dest)
         tmp.unlink()
