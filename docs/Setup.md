@@ -36,3 +36,22 @@ bash isaac.sh diagnosis_10k/link2_recover_1217/train_link.py link2_recovery_B
 ## 验证范围
 
 部署环境已完成方案 B 的预检和首轮双卡更新。仓库将机器路径改为环境变量，忽略内部队列、模型和数据。发布版已做静态检查，尚未在全新环境从原始数据跑完整条训练流程。历史实验中准备输入、检查点命名和 SHA-256 校验均与当时的实验绑定。
+
+## 连续越障存档
+
+D、四障初版和 TSI 的代码分别保留在 `diagnosis_10k/link3_D_1220`、`diagnosis_10k/link4_DE_1221`、`diagnosis_10k/link4_TSI_1221`。四障初版仅留作历史参考。下列预检依赖原训练缓存、冻结教师和学生权重，须从仓库根目录执行。D 的 `LINK_SOURCE` 指向 B 21,500，TSI 的 `LINK_SOURCE` 必须切换到 D 26,000。默认位置和校验值见各目录的 `link_assets.py`。
+
+```bash
+bash isaac.sh diagnosis_10k/link3_D_1220/train_link.py link3_D_probe --preflight
+```
+
+TSI 预检使用全新的输出目录。E 表示四障布局，检查点仍取自 D。两种预检均不提交训练。
+
+```bash
+export LINK_VARIANT=E
+export LINK_OUT="$PWD/diagnosis_10k/vision45/link4_TSI_1221_verify/E"
+mkdir -p "$LINK_OUT"
+bash isaac.sh diagnosis_10k/link4_TSI_1221/train_link.py --preflight
+```
+
+完整四障评估还依赖外部赛道模块 `cross_lane`、布局模板、配套的 MuJoCo 工具和 ONNX 导出模板。这些依赖与训练权重未收录。已有逐场文件可直接核对，见[评估结果](Continuous.md)。
